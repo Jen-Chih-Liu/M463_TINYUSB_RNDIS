@@ -1,0 +1,75 @@
+# lwIP 源碼文件列表 (用於 KEIL 專案)
+
+## Group: lwIP_Core
+
+```
+..\..\..\ThirdParty\lwip\src\core\altcp.c
+..\..\..\ThirdParty\lwip\src\core\altcp_alloc.c
+..\..\..\ThirdParty\lwip\src\core\altcp_tcp.c
+..\..\..\ThirdParty\lwip\src\core\def.c
+..\..\..\ThirdParty\lwip\src\core\dns.c
+..\..\..\ThirdParty\lwip\src\core\inet_chksum.c
+..\..\..\ThirdParty\lwip\src\core\init.c
+..\..\..\ThirdParty\lwip\src\core\ip.c
+..\..\..\ThirdParty\lwip\src\core\mem.c
+..\..\..\ThirdParty\lwip\src\core\memp.c
+..\..\..\ThirdParty\lwip\src\core\netif.c
+..\..\..\ThirdParty\lwip\src\core\pbuf.c
+..\..\..\ThirdParty\lwip\src\core\raw.c
+..\..\..\ThirdParty\lwip\src\core\stats.c
+..\..\..\ThirdParty\lwip\src\core\sys.c
+..\..\..\ThirdParty\lwip\src\core\tcp.c
+..\..\..\ThirdParty\lwip\src\core\tcp_in.c
+..\..\..\ThirdParty\lwip\src\core\tcp_out.c
+..\..\..\ThirdParty\lwip\src\core\timeouts.c
+..\..\..\ThirdParty\lwip\src\core\udp.c
+```
+
+## Group: lwIP_IPv4
+
+```
+..\..\..\ThirdParty\lwip\src\core\ipv4\autoip.c
+..\..\..\ThirdParty\lwip\src\core\ipv4\dhcp.c
+..\..\..\ThirdParty\lwip\src\core\ipv4\etharp.c
+..\..\..\ThirdParty\lwip\src\core\ipv4\icmp.c
+..\..\..\ThirdParty\lwip\src\core\ipv4\igmp.c
+..\..\..\ThirdParty\lwip\src\core\ipv4\ip4.c
+..\..\..\ThirdParty\lwip\src\core\ipv4\ip4_addr.c
+..\..\..\ThirdParty\lwip\src\core\ipv4\ip4_frag.c
+```
+
+## Group: lwIP_NetIF
+
+```
+..\..\..\ThirdParty\lwip\src\netif\ethernet.c
+```
+
+## Group: lwIP_Apps
+
+```
+..\..\..\ThirdParty\lwip\src\apps\http\httpd.c
+```
+
+## Group: Network_Services
+
+```
+dhserver.c
+dnserver.c
+```
+
+## Include Paths (添加到 Options → C/C++ → Include Paths)
+
+```
+..\..\..\ThirdParty\lwip\src\include
+..\..\..\ThirdParty\lwip\src\include\ipv4
+..\..\..\ThirdParty\lwip\src\include\lwip\apps
+```
+
+## Preprocessor Defines (Options → C/C++ → Preprocessor Symbols → Define)
+
+```
+NO_SYS=1
+CFG_TUD_ECM_RNDIS=1
+CFG_TUD_NET_MTU=1514
+HTTPD_USE_CUSTOM_FSDATA=0
+```

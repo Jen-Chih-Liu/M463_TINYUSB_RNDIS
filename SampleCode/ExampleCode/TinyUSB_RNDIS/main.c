@@ -5,7 +5,7 @@
  * $Date: 18/07/18 3:24p $
  * @brief
  *           Demonstrate how to implement a TinyUSB RNDIS (USB Ethernet) device.
- *           It supports USB network interface with DHCP server.
+ *           Simple implementation without lwIP - direct packet handling.
  * @note
  * SPDX-License-Identifier: Apache-2.0
  * Copyright (C) 2018 Nuvoton Technology Corp. All rights reserved.
@@ -13,16 +13,26 @@
 #include <stdio.h>
 #include "NuMicro.h"
 #include <stdlib.h>
-#include <stdio.h>
 #include <string.h>
 
 #include "bsp/board_api.h"
 #include "tusb.h"
 #include "class/net/net_device.h"
+#include "network_simple.h"
 
-void network_task(void);
+//--------------------------------------------------------------------+
+// Network Configuration
+//--------------------------------------------------------------------+
+
+// MAC address
+uint8_t tud_network_mac_address[6] = {0x02, 0x02, 0x84, 0x6A, 0x96, 0x00};
+
+//--------------------------------------------------------------------+
+// System Tick
+//--------------------------------------------------------------------+
 
 volatile uint32_t system_ticks = 0;
+
 void SysTick_Handler(void)
 {
     system_ticks++;
@@ -102,115 +112,118 @@ void SYS_Init(void)
 /*---------------------------------------------------------------------------------------------------------*/
 int32_t main(void)
 {
-    /* Unlock protected registers */
     SYS_UnlockReg();
-
-    /* Init System, peripheral clock and multi-function I/O */
     SYS_Init();
-
-    /* Init UART0 to 115200-8n1 for print message */
     UART_Open(UART0, 115200);
 
+    printf("\n\n");
+    printf("========================================\n");
+    printf("  Nuvoton M460 TinyUSB RNDIS Demo\n");
+    printf("========================================\n");
+    printf("Device IP: 192.168.7.1\n");
+    printf("Host should auto-receive IP\n");
     printf("\n");
-    printf("+--------------------------------------------------------+\n");
-    printf("|        TinyUSB RNDIS (USB Ethernet) Sample Code        |\n");
-    printf("+--------------------------------------------------------+\n");
-    printf("Device will appear as USB Ethernet/RNDIS adapter.\n");
-    printf("Device IP: 192.168.7.1, Host will get: 192.168.7.2\n");
-    printf("Try ping 192.168.7.1 from your PC.\n");
-    printf("USB Speed: %s\n", (CFG_TUD_MAX_SPEED == OPT_MODE_HIGH_SPEED) ? "High Speed Capable" : "Full Speed");
+    printf("Instructions:\n");
+    printf("1. Connect USB cable to PC\n");
+    printf("2. RNDIS device will appear\n");
+    printf("3. Try: ping 192.168.7.1\n");
+    printf("4. Open: http://192.168.7.1\n");
+    printf("========================================\n");
     printf("\n");
     
     // 1ms tick timer
     SysTick_Config(200000000 / 1000);
 
-    // init device stack on configured roothub port
+    printf("Initializing USB stack...\n");
     tud_init(BOARD_TUD_RHPORT);
+    printf("USB stack ready!\n");
+    printf("Waiting for host connection...\n\n");
 
-    while(1) {
-        tud_task(); // tinyusb device task
+    uint32_t last_print = 0;
+    bool was_mounted = false;
+    
+    while(1)
+    {
+        tud_task();
 
-        network_task();
+        if (board_millis() - last_print > 2000)
+        {
+            last_print = board_millis();
+            bool mounted = tud_mounted();
+            
+            if (mounted && !was_mounted)
+            {
+                printf("\n>>> USB CONNECTED <<<\n");
+                printf("RNDIS device is now active!\n");
+                printf("Try: ping 192.168.7.1\n");
+                printf("Or visit: http://192.168.7.1\n\n");
+                was_mounted = true;
+            }
+            else if (!mounted && was_mounted)
+            {
+                printf("\n>>> USB DISCONNECTED <<<\n\n");
+                was_mounted = false;
+            }
+            else if (!mounted)
+            {
+                printf("Waiting for USB connection...\n");
+            }
+        }
     }
-}
-
-//--------------------------------------------------------------------+
-// Network Configuration
-//--------------------------------------------------------------------+
-
-// MAC address: 02:xx:xx:xx:xx:xx
-// Export MAC address for TinyUSB RNDIS
-uint8_t tud_network_mac_address[6] = {0x02, 0x02, 0x84, 0x6A, 0x96, 0x00};
-
-// Network parameters for RNDIS
-// Device IP: 192.168.7.1, Host: 192.168.7.2
-static const uint8_t device_ip[4] = {192, 168, 7, 1};
-static const uint8_t host_ip[4] = {192, 168, 7, 2};
-static const uint8_t netmask[4] = {255, 255, 255, 0};
-
-//--------------------------------------------------------------------+
-// Network Task - Handle ICMP Echo (Ping)
-//--------------------------------------------------------------------+
-
-void network_task(void)
-{
-    // Renew receive buffer to allow receiving more packets
-    // This function should be called periodically
-    tud_network_recv_renew();
 }
 
 //--------------------------------------------------------------------+
 // TinyUSB Network Callbacks
 //--------------------------------------------------------------------+
 
-// Invoked when received new data
 bool tud_network_recv_cb(const uint8_t *src, uint16_t size)
 {
-    // This callback is invoked when a packet is received from host
-    printf("Received packet: %u bytes\n", size);
-    
-    // For debugging: print first 64 bytes
     if (size > 0)
     {
-        printf("Data: ");
-        for(uint16_t i = 0; i < (size < 64 ? size : 64); i++)
-        {
-            printf("%02X ", src[i]);
-        }
-        printf("\n");
+        handle_network_packet(src, size);
     }
     
-    // Return true to accept packet
+    tud_network_recv_renew();
     return true;
 }
 
-// Invoked when host requests to transmit data
 uint16_t tud_network_xmit_cb(uint8_t *dst, void *ref, uint16_t arg)
 {
-    // Copy packet data to dst buffer
-    // For now, we don't send any packets
-    (void) dst;
-    (void) ref;
-    (void) arg;
+    (void)ref;
+    (void)arg;
+    (void)dst;
     return 0;
 }
 
-// Return the MAC address
-const uint8_t* tud_network_mac_address_cb(void)
-{
-    return tud_network_mac_address;
-}
-
-// Initialize network interface
 void tud_network_init_cb(void)
 {
-    const char* speed_str[] = { "Full", "Low", "High" };
-    printf("Network interface initialized\n");
-    printf("MAC Address: %02X:%02X:%02X:%02X:%02X:%02X\n", 
-           tud_network_mac_address[0], tud_network_mac_address[1], tud_network_mac_address[2],
-           tud_network_mac_address[3], tud_network_mac_address[4], tud_network_mac_address[5]);
-    printf("USB Speed: %s Speed\n", speed_str[tud_speed_get()]);
+    printf("\n========================================\n");
+    printf("Network Interface Initialized!\n");
+    printf("MAC: %02X:%02X:%02X:%02X:%02X:%02X\n",
+           tud_network_mac_address[0], tud_network_mac_address[1],
+           tud_network_mac_address[2], tud_network_mac_address[3],
+           tud_network_mac_address[4], tud_network_mac_address[5]);
+    printf("Ready to receive packets!\n");
+    printf("========================================\n\n");
+}
+
+void tud_mount_cb(void)
+{
+    printf(">>> Device Mounted <<<\n");
+}
+
+void tud_umount_cb(void)
+{
+    printf(">>> Device Unmounted <<<\n");
+}
+
+void tud_suspend_cb(bool remote_wakeup_en)
+{
+    (void)remote_wakeup_en;
+}
+
+void tud_resume_cb(void)
+{
 }
 
 /*** (C) COPYRIGHT 2018 Nuvoton Technology Corp. ***/
-

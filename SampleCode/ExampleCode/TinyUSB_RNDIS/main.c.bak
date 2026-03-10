@@ -1,0 +1,602 @@
+/******************************************************************************
+ * @file     main.c
+ * @version  V1.00
+ * $Revision: 14 $
+ * $Date: 18/07/18 3:24p $
+ * @brief
+ *           Demonstrate how to implement a TinyUSB RNDIS (USB Ethernet) device.
+ *           Simple implementation without lwIP - direct packet handling.
+ * @note
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright (C) 2018 Nuvoton Technology Corp. All rights reserved.
+ *****************************************************************************/
+#include <stdio.h>
+#include "NuMicro.h"
+#include <stdlib.h>
+#include <string.h>
+
+#include "bsp/board_api.h"
+#include "tusb.h"
+#include "class/net/net_device.h"
+
+//--------------------------------------------------------------------+
+// Network Configuration
+//--------------------------------------------------------------------+
+
+// MAC addresses
+uint8_t tud_network_mac_address[6] = {0x02, 0x02, 0x84, 0x6A, 0x96, 0x00};
+
+// IP configuration
+static const uint8_t device_ip[4] = {192, 168, 7, 1};
+static const uint8_t host_ip[4] = {192, 168, 7, 2};
+static const uint8_t subnet_mask[4] = {255, 255, 255, 0};
+
+// Learned host MAC address
+static uint8_t learned_host_mac[6] = {0};
+static bool host_mac_learned = false;
+
+// Packet buffers
+static uint8_t tx_buffer[1536];
+static uint8_t rx_buffer[1536];
+
+//--------------------------------------------------------------------+
+// System Tick
+//--------------------------------------------------------------------+
+
+volatile uint32_t system_ticks = 0;
+
+void SysTick_Handler(void)
+{
+    system_ticks++;
+}
+
+uint32_t board_millis(void)
+{
+    return system_ticks;
+}
+
+void USBD20_IRQHandler(void)
+{
+    tud_int_handler(0);
+}
+
+//--------------------------------------------------------------------+
+// Utility Functions
+//--------------------------------------------------------------------+
+
+static uint16_t checksum(const void *data, uint16_t len, uint32_t sum)
+{
+    const uint8_t *addr = (const uint8_t *)data;
+    
+    while (len > 1)
+    {
+        sum += (addr[0] << 8) | addr[1];
+        addr += 2;
+        len -= 2;
+    }
+    
+    if (len > 0)
+        sum += addr[0] << 8;
+    
+    while (sum >> 16)
+        sum = (sum & 0xffff) + (sum >> 16);
+    
+    return (uint16_t)~sum;
+}
+
+static bool ip_compare(const uint8_t *ip1, const uint8_t *ip2)
+{
+    return (ip1[0] == ip2[0] && ip1[1] == ip2[1] && ip1[2] == ip2[2] && ip1[3] == ip2[3]);
+}
+
+int IsDebugFifoEmpty(void);
+
+void SYS_Init(void)
+{
+    uint32_t volatile i;
+
+    /* Unlock protected registers */
+    SYS_UnlockReg();
+
+    /*---------------------------------------------------------------------------------------------------------*/
+    /* Init System Clock                                                                                       */
+    /*---------------------------------------------------------------------------------------------------------*/
+
+    /* Enable HIRC and HXT clock */
+    CLK_EnableXtalRC(CLK_PWRCTL_HIRCEN_Msk | CLK_PWRCTL_HXTEN_Msk);
+
+    /* Wait for HIRC and HXT clock ready */
+    CLK_WaitClockReady(CLK_STATUS_HIRCSTB_Msk | CLK_STATUS_HXTSTB_Msk);
+
+    /* Set PCLK0 and PCLK1 to HCLK/2 */
+    CLK->PCLKDIV = (CLK_PCLKDIV_APB0DIV_DIV2 | CLK_PCLKDIV_APB1DIV_DIV2);
+
+    /* Set core clock to 200MHz */
+    CLK_SetCoreClock(FREQ_200MHZ);
+
+    /* Enable all GPIO clock */
+    CLK->AHBCLK0 |= CLK_AHBCLK0_GPACKEN_Msk | CLK_AHBCLK0_GPBCKEN_Msk | CLK_AHBCLK0_GPCCKEN_Msk | CLK_AHBCLK0_GPDCKEN_Msk |
+                    CLK_AHBCLK0_GPECKEN_Msk | CLK_AHBCLK0_GPFCKEN_Msk | CLK_AHBCLK0_GPGCKEN_Msk | CLK_AHBCLK0_GPHCKEN_Msk;
+    CLK->AHBCLK1 |= CLK_AHBCLK1_GPICKEN_Msk | CLK_AHBCLK1_GPJCKEN_Msk;
+
+    /* Enable UART0 module clock */
+    CLK_EnableModuleClock(UART0_MODULE);
+
+    /* Select UART0 module clock source as HIRC and UART0 module clock divider as 1 */
+    CLK_SetModuleClock(UART0_MODULE, CLK_CLKSEL1_UART0SEL_HIRC, CLK_CLKDIV0_UART0(1));
+
+    /* Select HSUSBD */
+    SYS->USBPHY &= ~SYS_USBPHY_HSUSBROLE_Msk;
+
+    /* Enable USB PHY */
+    SYS->USBPHY = (SYS->USBPHY & ~(SYS_USBPHY_HSUSBROLE_Msk | SYS_USBPHY_HSUSBACT_Msk)) | SYS_USBPHY_HSUSBEN_Msk;
+    for(i = 0; i < 0x1000; i++);   // delay > 10 us
+    SYS->USBPHY |= SYS_USBPHY_HSUSBACT_Msk;
+
+    /* Enable HSUSBD module clock */
+    CLK_EnableModuleClock(HSUSBD_MODULE);
+
+    /*---------------------------------------------------------------------------------------------------------*/
+    /* Init I/O Multi-function                                                                                 */
+    /*---------------------------------------------------------------------------------------------------------*/
+
+    /* Set multi-function pins for UART0 RXD and TXD */
+    SET_UART0_RXD_PB12();
+    SET_UART0_TXD_PB13();
+
+    /* Lock protected registers */
+    SYS_LockReg();
+}
+
+/*---------------------------------------------------------------------------------------------------------*/
+/*  Main Function                                                                                          */
+/*---------------------------------------------------------------------------------------------------------*/
+int32_t main(void)
+{
+    /* Unlock protected registers */
+    SYS_UnlockReg();
+
+    /* Init System, peripheral clock and multi-function I/O */
+    SYS_Init();
+
+    /* Init UART0 to 115200-8n1 for print message */
+    UART_Open(UART0, 115200);
+
+    printf("\n");
+    printf("+--------------------------------------------------------+\n");
+    printf("|   TinyUSB RNDIS Simple Web Server Sample Code          |\n");
+    printf("+--------------------------------------------------------+\n");
+    printf("Device will appear as USB Ethernet/RNDIS adapter.\n");
+    printf("Device IP: 192.168.7.1\n");
+    printf("\n");
+    printf("IMPORTANT: Manual network setup required:\n");
+    printf("1. Set host IP to: 192.168.7.2\n");
+    printf("2. Subnet mask: 255.255.255.0\n");
+    printf("3. Try ping 192.168.7.1 from your PC\n");
+    printf("4. Open browser to http://192.168.7.1\n");
+    printf("\n");
+    printf("Note: This is simplified version (no DHCP/DNS)\n");
+    printf("USB Speed: %s\n", (CFG_TUD_MAX_SPEED == OPT_MODE_HIGH_SPEED) ? "High Speed Capable" : "Full Speed");
+    printf("\n");
+    
+    // 1ms tick timer
+    SysTick_Config(200000000 / 1000);
+
+    printf("Initializing TinyUSB...\n");
+    // init device stack on configured roothub port
+    tud_init(BOARD_TUD_RHPORT);
+    printf("TinyUSB initialized. Waiting for USB connection...\n");
+    printf("Please connect USB cable to PC.\n");
+    printf("\n");
+
+    uint32_t last_print = 0;
+    bool was_mounted = false;
+    uint32_t connection_check_count = 0;
+    
+    while(1) {
+        tud_task(); // tinyusb device task
+
+        // Print status every 2 seconds
+        if (board_millis() - last_print > 2000)
+        {
+            last_print = board_millis();
+            bool mounted = tud_mounted();
+            bool ready = tud_ready();
+            bool connected = tud_connected();
+            connection_check_count++;
+            
+            if (mounted && !was_mounted)
+            {
+                printf(">>> USB Device Connected and Configured! <<<\n");
+                printf("RNDIS device should now be visible on host.\n");
+                was_mounted = true;
+            }
+            else if (!mounted && was_mounted)
+            {
+                printf(">>> USB Device Disconnected <<<\n");
+                was_mounted = false;
+            }
+            
+            if (!mounted)
+            {
+                printf("[%lu] Status: mounted=%d, ready=%d, connected=%d\n", 
+                       connection_check_count, mounted, ready, connected);
+                if (!connected)
+                {
+                    printf("  -> Check: Is USB cable connected?\n");
+                }
+                else if (connected && !mounted)
+                {
+                    printf("  -> USB connected but not configured. Enumeration in progress...\n");
+                }
+            }
+            else
+            {
+                printf("[%lu] RNDIS Device Active (mounted=%d)\n", connection_check_count, mounted);
+            }
+        }
+
+        network_task();
+    }
+}
+
+//--------------------------------------------------------------------+
+// Network Configuration
+//--------------------------------------------------------------------+
+
+// MAC address: 02:xx:xx:xx:xx:xx
+// Export MAC address for TinyUSB RNDIS
+uint8_t tud_network_mac_address[6] = {0x02, 0x02, 0x84, 0x6A, 0x96, 0x00};
+
+// Network parameters for RNDIS
+// Device IP: 192.168.7.1, Host: 192.168.7.2
+static const uint8_t device_ip[4] = {192, 168, 7, 1};
+static const uint8_t host_ip[4] = {192, 168, 7, 2};
+static const uint8_t netmask[4] = {255, 255, 255, 0};
+
+// lwIP network interface
+static struct netif netif_data;
+static struct netif *netif = &netif_data;
+
+// DHCP server state
+static struct udp_pcb *dhcp_pcb = NULL;
+
+// Packet buffer for network
+static uint8_t rx_buffer[1536];
+static uint16_t rx_len = 0;
+static bool packet_ready = false;
+
+//--------------------------------------------------------------------+
+// lwIP Low-Level Network Interface
+//--------------------------------------------------------------------+
+
+// Called by lwIP to send packet
+static err_t netif_output(struct netif *netif, struct pbuf *p)
+{
+    (void)netif;
+    
+    // Allocate transmit buffer
+    if (!tud_network_can_xmit(p->tot_len))
+    {
+        return ERR_USE;
+    }
+    
+    // Copy pbuf chain to transmit buffer
+    void *buf;
+    if (tud_network_xmit_allocate(&buf, p->tot_len))
+    {
+        uint8_t *dst = (uint8_t *)buf;
+        for (struct pbuf *q = p; q != NULL; q = q->next)
+        {
+            memcpy(dst, q->payload, q->len);
+            dst += q->len;
+        }
+        tud_network_xmit_commit(p->tot_len);
+        printf("TX: %u bytes\n", p->tot_len);
+        return ERR_OK;
+    }
+    
+    return ERR_MEM;
+}
+
+// Initialize network interface
+static err_t netif_init(struct netif *netif)
+{
+    netif->linkoutput = netif_output;
+    netif->output = etharp_output;
+    netif->mtu = 1500;
+    netif->flags = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP | NETIF_FLAG_LINK_UP | NETIF_FLAG_UP;
+    memcpy(netif->hwaddr, tud_network_mac_address, 6);
+    netif->hwaddr_len = 6;
+    return ERR_OK;
+}
+
+//--------------------------------------------------------------------+
+// Simple DHCP Server Implementation
+//--------------------------------------------------------------------+
+
+#define DHCP_SERVER_PORT    67
+#define DHCP_CLIENT_PORT    68
+
+#define DHCP_DISCOVER       1
+#define DHCP_OFFER          2
+#define DHCP_REQUEST        3
+#define DHCP_ACK            5
+
+static void dhcp_server_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port)
+{
+    (void)arg;
+    
+    if (p->len < 240) {
+        pbuf_free(p);
+        return;
+    }
+    
+    uint8_t *data = (uint8_t *)p->payload;
+    uint8_t msg_type = data[0];
+    
+    // Parse DHCP message type from options
+    uint8_t dhcp_msg_type = 0;
+    for (int i = 240; i < p->len - 2; i++) {
+        if (data[i] == 53 && data[i+1] == 1) {  // DHCP Message Type option
+            dhcp_msg_type = data[i+2];
+            break;
+        }
+    }
+    
+    if (dhcp_msg_type == DHCP_DISCOVER || dhcp_msg_type == DHCP_REQUEST)
+    {
+        printf("DHCP %s received\n", dhcp_msg_type == DHCP_DISCOVER ? "DISCOVER" : "REQUEST");
+        
+        // Prepare DHCP OFFER/ACK
+        struct pbuf *reply = pbuf_alloc(PBUF_TRANSPORT, 300, PBUF_RAM);
+        if (reply)
+        {
+            uint8_t *rdata = (uint8_t *)reply->payload;
+            memset(rdata, 0, 300);
+            
+            // DHCP header
+            rdata[0] = 2;  // Boot Reply
+            rdata[1] = 1;  // Ethernet
+            rdata[2] = 6;  // Hardware address length
+            memcpy(rdata + 4, data + 4, 4);  // Transaction ID
+            memcpy(rdata + 28, data + 28, 6);  // Client MAC
+            
+            // Your IP address (192.168.7.2)
+            rdata[16] = 192; rdata[17] = 168; rdata[18] = 7; rdata[19] = 2;
+            
+            // Server IP (192.168.7.1)
+            rdata[20] = 192; rdata[21] = 168; rdata[22] = 7; rdata[23] = 1;
+            
+            // Magic cookie
+            rdata[236] = 99; rdata[237] = 130; rdata[238] = 83; rdata[239] = 99;
+            
+            int opt = 240;
+            // DHCP Message Type
+            rdata[opt++] = 53; rdata[opt++] = 1;
+            rdata[opt++] = (dhcp_msg_type == DHCP_DISCOVER) ? DHCP_OFFER : DHCP_ACK;
+            
+            // Server Identifier
+            rdata[opt++] = 54; rdata[opt++] = 4;
+            rdata[opt++] = 192; rdata[opt++] = 168; rdata[opt++] = 7; rdata[opt++] = 1;
+            
+            // Lease Time (1 hour)
+            rdata[opt++] = 51; rdata[opt++] = 4;
+            rdata[opt++] = 0; rdata[opt++] = 0; rdata[opt++] = 14; rdata[opt++] = 16;
+            
+            // Subnet Mask
+            rdata[opt++] = 1; rdata[opt++] = 4;
+            rdata[opt++] = 255; rdata[opt++] = 255; rdata[opt++] = 255; rdata[opt++] = 0;
+            
+            // Router
+            rdata[opt++] = 3; rdata[opt++] = 4;
+            rdata[opt++] = 192; rdata[opt++] = 168; rdata[opt++] = 7; rdata[opt++] = 1;
+            
+            // DNS Server
+            rdata[opt++] = 6; rdata[opt++] = 4;
+            rdata[opt++] = 192; rdata[opt++] = 168; rdata[opt++] = 7; rdata[opt++] = 1;
+            
+            // End
+            rdata[opt++] = 255;
+            
+            reply->len = opt;
+            reply->tot_len = opt;
+            
+            ip_addr_t dst_ip = IPADDR4_INIT_BYTES(255, 255, 255, 255);
+            udp_sendto(pcb, reply, &dst_ip, DHCP_CLIENT_PORT);
+            pbuf_free(reply);
+            
+            printf("DHCP %s sent (IP: 192.168.7.2)\n", dhcp_msg_type == DHCP_DISCOVER ? "OFFER" : "ACK");
+        }
+    }
+    
+    pbuf_free(p);
+}
+
+static void dhcp_server_init(void)
+{
+    dhcp_pcb = udp_new();
+    if (dhcp_pcb)
+    {
+        udp_bind(dhcp_pcb, IP_ADDR_ANY, DHCP_SERVER_PORT);
+        udp_recv(dhcp_pcb, dhcp_server_recv, NULL);
+        printf("DHCP Server started\n");
+    }
+}
+
+//--------------------------------------------------------------------+
+// Network Task - Handle lwIP and web server
+//--------------------------------------------------------------------+
+
+void network_task(void)
+{
+    // Process pending packets
+    if (packet_ready)
+    {
+        struct pbuf *p = pbuf_alloc(PBUF_RAW, rx_len, PBUF_POOL);
+        if (p)
+        {
+            memcpy(p->payload, rx_buffer, rx_len);
+            if (netif->input(p, netif) != ERR_OK)
+            {
+                pbuf_free(p);
+            }
+        }
+        packet_ready = false;
+    }
+    
+    // Process lwIP timeouts (ARP, TCP, etc.)
+    sys_check_timeouts();
+    
+    /* Renew receive buffer to allow receiving more packets */
+    tud_network_recv_renew();
+}
+
+//--------------------------------------------------------------------+
+// TinyUSB Network Callbacks
+//--------------------------------------------------------------------+
+
+// Invoked when received new data
+bool tud_network_recv_cb(const uint8_t *src, uint16_t size)
+{
+    if (size > 0 && size <= sizeof(rx_buffer))
+    {
+        // Store packet for lwIP processing
+        memcpy(rx_buffer, src, size);
+        rx_len = size;
+        packet_ready = true;
+        
+        // Print packet info
+        if (size >= 14) {
+            uint16_t eth_type = (src[12] << 8) | src[13];
+            const char* type_str = "Unknown";
+            if (eth_type == 0x0806) type_str = "ARP";
+            else if (eth_type == 0x0800) {
+                if (size >= 34) {
+                    uint8_t ip_proto = src[23];
+                    if (ip_proto == 1) type_str = "ICMP";
+                    else if (ip_proto == 6) type_str = "TCP";
+                    else if (ip_proto == 17) type_str = "UDP";
+                    else type_str = "IP";
+                }
+            }
+            printf("RX: %u bytes [%s]\n", size, type_str);
+        }
+    }
+    
+    return true;
+}
+
+// Invoked when host requests to transmit data
+uint16_t tud_network_xmit_cb(uint8_t *dst, void *ref, uint16_t arg)
+{
+    // This is called when TinyUSB wants to transmit a packet
+    // ref is the pbuf, arg is unused
+    struct pbuf *p = (struct pbuf *)ref;
+    
+    if (p && dst)
+    {
+        // Copy pbuf chain to destination buffer
+        uint16_t copied = 0;
+        for (struct pbuf *q = p; q != NULL && copied < arg; q = q->next)
+        {
+            uint16_t len = (q->len <= (arg - copied)) ? q->len : (arg - copied);
+            memcpy(dst + copied, q->payload, len);
+            copied += len;
+        }
+        return copied;
+    }
+    
+    return 0;
+}
+
+// Return the MAC address
+const uint8_t* tud_network_mac_address_cb(void)
+{
+    return tud_network_mac_address;
+}
+
+// Initialize network interface
+void tud_network_init_cb(void)
+{
+    const char* speed_str[] = { "Full", "Low", "High" };
+    printf("\n");
+    printf("========================================\n");
+    printf("Network interface initialized!\n");
+    printf("========================================\n");
+    printf("MAC Address: %02X:%02X:%02X:%02X:%02X:%02X\n", 
+           tud_network_mac_address[0], tud_network_mac_address[1], tud_network_mac_address[2],
+           tud_network_mac_address[3], tud_network_mac_address[4], tud_network_mac_address[5]);
+    printf("USB Speed: %s Speed\n", speed_str[tud_speed_get()]);
+    printf("\n");
+    
+    // Initialize lwIP
+    lwip_init();
+    printf("lwIP initialized\n");
+    
+    // Setup network interface
+    ip_addr_t ipaddr, netmask_addr, gw;
+    IP4_ADDR(&ipaddr, 192, 168, 7, 1);
+    IP4_ADDR(&netmask_addr, 255, 255, 255, 0);
+    IP4_ADDR(&gw, 192, 168, 7, 1);
+    
+    netif = netif_add(netif, &ipaddr, &netmask_addr, &gw, NULL, netif_init, ethernet_input);
+    netif_set_default(netif);
+    netif_set_up(netif);
+    netif_set_link_up(netif);
+    
+    printf("IP Address: %s\n", ip4addr_ntoa(netif_ip4_addr(netif)));
+    printf("Netmask: %s\n", ip4addr_ntoa(netif_ip4_netmask(netif)));
+    printf("Gateway: %s\n", ip4addr_ntoa(netif_ip4_gw(netif)));
+    
+    // Start DHCP server
+    dhcp_server_init();
+    
+    // Initialize HTTP server
+    webserver_init();
+    
+    printf("========================================\n");
+    printf("Network ready!\n");
+    printf("Host will automatically get IP via DHCP\n");
+    printf("Access web interface at: http://192.168.7.1\n");
+    printf("========================================\n");
+    printf("\n");
+}
+
+// Invoked when device is mounted (configured)
+void tud_mount_cb(void)
+{
+    printf("\n>>> USB MOUNTED (Device Configured) <<<\n");
+    printf("Host has configured the device.\n");
+    printf("RNDIS device should now appear on the host.\n\n");
+}
+
+// Invoked when device is unmounted
+void tud_umount_cb(void)
+{
+    printf("\n>>> USB UNMOUNTED <<<\n");
+    printf("Device disconnected or unconfigured.\n\n");
+}
+
+// Invoked when USB bus is suspended
+void tud_suspend_cb(bool remote_wakeup_en)
+{
+    (void) remote_wakeup_en;
+    printf("USB Suspended\n");
+}
+
+// Invoked when USB bus is resumed
+void tud_resume_cb(void)
+{
+    printf("USB Resumed\n");
+}
+
+// Return link state
+bool tud_network_link_state_cb(void)
+{
+    // Link is always up in this simple implementation
+    return true;
+}
+
+/*** (C) COPYRIGHT 2018 Nuvoton Technology Corp. ***/
+

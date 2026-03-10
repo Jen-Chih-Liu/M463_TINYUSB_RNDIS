@@ -41,7 +41,7 @@ extern "C" {
 #endif
 
 #ifndef CFG_TUSB_DEBUG
-#define CFG_TUSB_DEBUG        0
+#define CFG_TUSB_DEBUG        2
 #endif
 
 // Enable Device stack
@@ -97,6 +97,7 @@ extern "C" {
 
 // RNDIS Configuration - Use smaller MTU for better compatibility
 #define CFG_TUD_NET_MTU           1024
+// Note: CFG_TUD_NET_ENDPOINT_SIZE is auto-defined by TinyUSB based on speed
 
 // CDC Endpoint transfer buffer size (512 for High Speed)
 #define CFG_TUD_CDC_EP_BUFSIZE    512
